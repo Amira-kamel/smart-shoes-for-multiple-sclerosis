@@ -1,0 +1,400 @@
+// // ==================== إعدادات حساس المسافة ====================
+//////////////////////////////////////////////////////////////////////////////////////////////////////
+#include "esp_camera.h"
+#include <WiFi.h>
+#include <HTTPClient.h>
+
+// ==================== Pins for AI-Thinker ESP32-CAM ====================
+#define PWDN_GPIO_NUM     32
+#define RESET_GPIO_NUM    -1
+#define XCLK_GPIO_NUM      0
+#define SIOD_GPIO_NUM     26
+#define SIOC_GPIO_NUM     27
+#define Y9_GPIO_NUM       35
+#define Y8_GPIO_NUM       34
+#define Y7_GPIO_NUM       39
+#define Y6_GPIO_NUM       36
+#define Y5_GPIO_NUM       21
+#define Y4_GPIO_NUM       19
+#define Y3_GPIO_NUM       18
+#define Y2_GPIO_NUM        5
+#define VSYNC_GPIO_NUM    25
+#define HREF_GPIO_NUM     23
+#define PCLK_GPIO_NUM     22
+
+// ==================== WiFi Settings ====================
+const char *ssid = "Omnia";
+const char *password = "Laila17112023";
+const char* serverURL = "http://10.231.89.215:8000";
+
+// ==================== System Settings ====================
+unsigned long lastCaptureTime = 0;
+const unsigned long CAPTURE_INTERVAL = 5000;
+unsigned long lastDistanceCheck = 0;
+const unsigned long DISTANCE_CHECK_INTERVAL = 1000;
+
+// ==================== Distance Sensor Settings ====================
+const int sensorPin = A0;  // sensor output pin
+float currentDistance = 0.0;
+float safeDistanceThreshold = 30.0;
+
+// ==================== System States ====================
+enum SystemState {
+  STATE_NORMAL,
+  STATE_STAIRS_DETECTED,
+  STATE_TOO_CLOSE,
+  STATE_ALERT
+};
+
+SystemState currentState = STATE_NORMAL;
+bool stairsDetected = false;
+int stairsDetectionCount = 0;
+const int STAIRS_CONFIRM_COUNT = 2;
+
+bool alertActive = false;
+unsigned long lastAlertTime = 0;
+const unsigned long ALERT_INTERVAL = 1000;
+
+// ==================== Statistics ====================
+unsigned long totalImagesSent = 0;
+unsigned long stairsDetections = 0;
+unsigned long alertsTriggered = 0;
+
+// ==================== Distance Functions ====================
+float getDistance(int value) {
+  if(value <= 20) return 80.0; // avoid divide by zero
+  float distance = 4800.0 / (value - 20);
+  if(distance < 10) distance = 10;
+  if(distance > 80) distance = 80;
+  return distance;
+}
+
+float readDistanceSimple() {
+  int sensorValue = analogRead(sensorPin);
+  if(sensorValue < 20) return -1.0;
+  return getDistance(sensorValue);
+}
+
+// ==================== Camera Setup ====================
+bool setupCamera() {
+  camera_config_t config;
+  config.ledc_channel = LEDC_CHANNEL_0;
+  config.ledc_timer = LEDC_TIMER_0;
+  config.pin_d0 = Y2_GPIO_NUM;
+  config.pin_d1 = Y3_GPIO_NUM;
+  config.pin_d2 = Y4_GPIO_NUM;
+  config.pin_d3 = Y5_GPIO_NUM;
+  config.pin_d4 = Y6_GPIO_NUM;
+  config.pin_d5 = Y7_GPIO_NUM;
+  config.pin_d6 = Y8_GPIO_NUM;
+  config.pin_d7 = Y9_GPIO_NUM;
+  config.pin_xclk = XCLK_GPIO_NUM;
+  config.pin_pclk = PCLK_GPIO_NUM;
+  config.pin_vsync = VSYNC_GPIO_NUM;
+  config.pin_href = HREF_GPIO_NUM;
+  config.pin_sccb_sda = SIOD_GPIO_NUM;
+  config.pin_sccb_scl = SIOC_GPIO_NUM;
+  config.pin_pwdn = PWDN_GPIO_NUM;
+  config.pin_reset = RESET_GPIO_NUM;
+
+  config.xclk_freq_hz = 5000000;
+  config.pixel_format = PIXFORMAT_RGB565;
+
+  if (psramFound() && ESP.getFreePsram() > 2000000) {
+    config.frame_size = FRAMESIZE_QVGA;
+    config.fb_count = 2;
+    config.grab_mode = CAMERA_GRAB_LATEST;
+    config.fb_location = CAMERA_FB_IN_PSRAM;
+  } else {
+    config.frame_size = FRAMESIZE_QQVGA;
+    config.fb_count = 1;
+    config.grab_mode = CAMERA_GRAB_WHEN_EMPTY;
+    config.fb_location = CAMERA_FB_IN_DRAM;
+  }
+
+  if (esp_camera_init(&config) != ESP_OK) return false;
+
+  sensor_t *s = esp_camera_sensor_get();
+  if (s != NULL) {
+    s->set_whitebal(s, 1);
+  }
+
+  return true;
+}
+
+// ==================== WiFi Functions ====================
+bool connectWiFi() {
+  WiFi.begin(ssid, password);
+  WiFi.setSleep(false);
+  int attempts = 0;
+  while (WiFi.status() != WL_CONNECTED && attempts < 30) {
+    delay(500);
+    Serial.print(".");
+    attempts++;
+  }
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("\n[OK] WiFi connected");
+    return true;
+  }
+  return false;
+}
+
+// ==================== Server Functions ====================
+bool testServerConnection() {
+  if (WiFi.status() != WL_CONNECTED) return false;
+  HTTPClient http;
+  http.begin(String(serverURL) + "/test-connection");
+  int code = http.GET();
+  http.end();
+  return code > 0;
+}
+
+bool sendImageToServer(camera_fb_t *fb) {
+  if (WiFi.status() != WL_CONNECTED) return false;
+  HTTPClient http;
+  String fullURL = String(serverURL) + "/predict-binary";
+  http.begin(fullURL);
+  String boundary = "ESP32CameraBoundary";
+  http.addHeader("Content-Type", "multipart/form-data; boundary=" + boundary);
+  http.addHeader("Connection", "close");
+
+  String body = "--" + boundary + "\r\n";
+  body += "Content-Disposition: form-data; name=\"image_data\"; filename=\"camera_capture.bin\"\r\n";
+  body += "Content-Type: application/octet-stream\r\n\r\n";
+
+  String body_end = "\r\n--" + boundary + "\r\n";
+  body_end += "Content-Disposition: form-data; name=\"width\"\r\n\r\n";
+  body_end += String(fb->width) + "\r\n";
+  body_end += "--" + boundary + "\r\n";
+  body_end += "Content-Disposition: form-data; name=\"height\"\r\n\r\n";
+  body_end += String(fb->height) + "\r\n";
+  body_end += "--" + boundary + "\r\n";
+  body_end += "Content-Disposition: form-data; name=\"format\"\r\n\r\n";
+  body_end += "RGB565\r\n";
+  body_end += "--" + boundary + "--\r\n";
+
+  size_t total_size = body.length() + fb->len + body_end.length();
+  uint8_t* full_payload = (uint8_t*)malloc(total_size);
+  if (!full_payload) { http.end(); return false; }
+  size_t pos = 0;
+  memcpy(full_payload + pos, body.c_str(), body.length()); pos += body.length();
+  memcpy(full_payload + pos, fb->buf, fb->len); pos += fb->len;
+  memcpy(full_payload + pos, body_end.c_str(), body_end.length());
+
+  int httpResponseCode = http.POST(full_payload, total_size);
+  free(full_payload);
+  http.end();
+  return httpResponseCode > 0;
+}
+
+// ==================== Setup ====================
+void setup() {
+  Serial.begin(115200);
+  delay(2000);
+
+  Serial.println("╔════════════════════════════════════════╗");
+  Serial.println("║   ESP32-CAM Stairs Detection System   ║");
+  Serial.println("║      with Distance Sensor (Sharp)     ║");
+  Serial.println("╚════════════════════════════════════════╝");
+  Serial.println();
+
+  pinMode(4, OUTPUT);
+  digitalWrite(4, LOW);
+
+  if (!setupCamera()) Serial.println("[ERROR] Camera setup failed!");
+  if (!connectWiFi()) Serial.println("[ERROR] WiFi connection failed!");
+  if (!testServerConnection()) Serial.println("[WARNING] Server connection test failed!");
+
+  Serial.println("\n✅ System initialized successfully!");
+
+  float initialDist = readDistanceSimple();
+  if (initialDist > 0) {
+    currentDistance = initialDist;
+    Serial.print("📏 Initial distance: ");
+    Serial.print(currentDistance, 1);
+    Serial.println(" cm");
+  }
+}
+
+// ==================== Main Loop ====================
+void loop() {
+  unsigned long currentMillis = millis();
+
+  // Capture image
+  if (currentMillis - lastCaptureTime >= CAPTURE_INTERVAL) {
+    captureAndSendImage();
+    lastCaptureTime = currentMillis;
+  }
+
+  // Distance monitoring
+  if (currentState == STATE_STAIRS_DETECTED || currentState == STATE_TOO_CLOSE) {
+    if (currentMillis - lastDistanceCheck >= DISTANCE_CHECK_INTERVAL) {
+      float newDistance = readDistanceSimple();
+      if (newDistance > 0) {
+        currentDistance = newDistance;
+        checkDistanceSafety();
+        Serial.print("📏 Distance now: ");
+        Serial.print(currentDistance);
+        Serial.println(" cm");
+      }
+      lastDistanceCheck = currentMillis;
+    }
+  }
+
+  handleAlert();
+  monitorWiFi();
+  handleSerialCommands();
+  delay(50);
+}
+
+// ==================== Distance Safety ====================
+void checkDistanceSafety() {
+  static float lastSafeDistance = 0;
+  switch (currentState) {
+    case STATE_NORMAL: break;
+    case STATE_STAIRS_DETECTED:
+      if (currentDistance < safeDistanceThreshold) {
+        if (lastSafeDistance >= safeDistanceThreshold || lastSafeDistance == 0) {
+          Serial.println("🚨 WARNING: Too close to stairs!");
+          currentState = STATE_TOO_CLOSE;
+          alertsTriggered++;
+          triggerAlert(true);
+        }
+      }
+      break;
+    case STATE_TOO_CLOSE:
+      if (currentDistance >= safeDistanceThreshold) {
+        Serial.println("✅ Safe distance restored");
+        currentState = stairsDetected ? STATE_STAIRS_DETECTED : STATE_NORMAL;
+        triggerAlert(false);
+      }
+      break;
+    case STATE_ALERT: break;
+  }
+  lastSafeDistance = currentDistance;
+}
+
+// ==================== Capture & Send ====================
+void captureAndSendImage() {
+  camera_fb_t *fb = esp_camera_fb_get();
+  if (!fb) { Serial.println("[ERROR] Failed to capture image"); return; }
+  bool sent = sendImageToServer(fb);
+  esp_camera_fb_return(fb);
+
+  if(sent){
+    totalImagesSent++;
+    bool serverDetectedStairs = simulateServerResponse();
+    if(serverDetectedStairs) handleStairsDetection();
+    else handleNoStairs();
+  }
+}
+
+// ==================== Simulate Server Response ====================
+bool simulateServerResponse() {
+  bool distanceCondition = currentDistance < safeDistanceThreshold * 1.5;
+  bool detected = distanceCondition && (random(0, 100) < 30);
+  return detected;
+}
+
+// ==================== Stairs Detection ====================
+void handleStairsDetection() {
+  stairsDetectionCount++;
+  if(stairsDetectionCount >= STAIRS_CONFIRM_COUNT){
+    if(!stairsDetected){
+      Serial.println("🪜 STAIRS CONFIRMED BY SERVER!");
+      stairsDetected = true;
+      stairsDetections++;
+      currentState = STATE_STAIRS_DETECTED;
+      Serial.println("📏 Starting distance monitoring...");
+    }
+    stairsDetectionCount = 0;
+  }
+}
+
+void handleNoStairs() {
+  if(stairsDetected){
+    Serial.println("✅ NO STAIRS DETECTED");
+    stairsDetected = false;
+    currentState = STATE_NORMAL;
+    triggerAlert(false);
+  }
+}
+
+// ==================== Alerts ====================
+void handleAlert() {
+  unsigned long currentMillis = millis();
+  if(alertActive){
+    if(currentState==STATE_TOO_CLOSE || currentState==STATE_ALERT){
+      if(currentMillis - lastAlertTime >= ALERT_INTERVAL){
+        static bool alertMsg = false;
+        alertMsg = !alertMsg;
+        if(alertMsg) Serial.println("🚨 DANGER! Too close to stairs!");
+        lastAlertTime = currentMillis;
+      }
+    } else alertActive = false;
+  }
+}
+
+void triggerAlert(bool activate){
+  if(activate && !alertActive){
+    alertActive = true;
+    lastAlertTime = millis();
+    Serial.println("🔴 ALERT ACTIVATED");
+  }
+  if(!activate && alertActive){
+    alertActive = false;
+    Serial.println("🟢 ALERT DEACTIVATED");
+  }
+}
+
+// ==================== WiFi Monitor ====================
+void monitorWiFi(){
+  static unsigned long lastWiFiCheck = 0;
+  static bool wasConnected = true;
+  unsigned long currentMillis = millis();
+  if(currentMillis - lastWiFiCheck >= 10000){
+    bool isConnected = (WiFi.status() == WL_CONNECTED);
+    if(wasConnected && !isConnected) Serial.println("[WARNING] WiFi disconnected!");
+    if(!wasConnected && isConnected) Serial.println("[OK] WiFi reconnected!");
+    wasConnected = isConnected;
+    lastWiFiCheck = currentMillis;
+  }
+}
+
+// ==================== Serial Commands ====================
+void handleSerialCommands() {
+  if(Serial.available()){
+    String cmd = Serial.readStringUntil('\n');
+    cmd.trim();
+    if(cmd=="status") printDetailedStatus();
+    else if(cmd=="distance"){ 
+      float d = readDistanceSimple();
+      Serial.print("Distance: "); Serial.println(d); 
+    }
+    else if(cmd=="reset"){ 
+      currentState=STATE_NORMAL; stairsDetected=false; stairsDetectionCount=0; alertActive=false;
+      Serial.println("System reset");
+    }
+  }
+}
+
+// ==================== Helpers ====================
+String getStateString(SystemState state){
+  switch(state){
+    case STATE_NORMAL: return "Normal";
+    case STATE_STAIRS_DETECTED: return "Stairs Detected";
+    case STATE_TOO_CLOSE: return "Too Close";
+    case STATE_ALERT: return "Alert Active";
+    default: return "Unknown";
+  }
+}
+
+void printDetailedStatus(){
+  Serial.printf("State: %s | Distance: %.1f cm | Safe Threshold: %.1f cm | Stairs: %s | Alert: %s\n",
+    getStateString(currentState).c_str(),
+    currentDistance,
+    safeDistanceThreshold,
+    stairsDetected?"YES":"NO",
+    alertActive?"YES":"NO"
+  );
+}

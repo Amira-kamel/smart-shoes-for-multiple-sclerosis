@@ -1,0 +1,834 @@
+#include "esp_camera.h"
+#include <WiFi.h>
+#include <HTTPClient.h>
+
+// ==================== إعدادات الكاميرا ====================
+// OV2640 camera module pins
+#define PWDN_GPIO_NUM     32
+#define RESET_GPIO_NUM    -1
+#define XCLK_GPIO_NUM      0
+#define SIOD_GPIO_NUM     26
+#define SIOC_GPIO_NUM     27
+#define Y9_GPIO_NUM       35
+#define Y8_GPIO_NUM       34
+#define Y7_GPIO_NUM       39
+#define Y6_GPIO_NUM       36
+#define Y5_GPIO_NUM       21
+#define Y4_GPIO_NUM       19
+#define Y3_GPIO_NUM       18
+#define Y2_GPIO_NUM        5
+#define VSYNC_GPIO_NUM    25
+#define HREF_GPIO_NUM     23
+#define PCLK_GPIO_NUM     22
+
+// ==================== إعدادات حساس المسافة ====================
+#define DISTANCE_SENSOR_PIN 12  // GPIO 12 لـ Sharp IR Sensor
+
+// ==================== إعدادات WiFi ====================
+const char *ssid = "HUAWEI nova 3e";
+const char *password = "3baf2e1000a5";
+const char* serverURL = "http://10.225.129.215:8000";
+
+// ==================== إعدادات النظام ====================
+unsigned long lastCaptureTime = 0;
+const unsigned long CAPTURE_INTERVAL = 5000; // 5 ثواني بين كل صورة
+unsigned long lastDistanceCheck = 0;
+const unsigned long DISTANCE_CHECK_INTERVAL = 500; // فحص المسافة كل 500 مللي
+
+// ==================== متغيرات حساس المسافة ====================
+const int numReadings = 10; // عدد القراءات لأخذ المتوسط
+int readings[numReadings];  // مصفوفة لتخزين القراءات
+int readIndex = 0;          // index للقراءة الحالية
+int total = 0;              // مجموع القراءات
+int average = 0;            // المتوسط
+
+// ==================== حالات النظام ====================
+enum SystemState {
+  STATE_NORMAL,          // وضع طبيعي
+  STATE_STAIRS_DETECTED, // تم اكتشاف درج
+  STATE_TOO_CLOSE,       // قريب جداً من الدرج
+  STATE_ALERT            // إنذار نشط
+};
+
+SystemState currentState = STATE_NORMAL;
+float currentDistance = 0.0;
+float safeDistanceThreshold = 30.0; // المسافة الآمنة بالسم
+
+// ==================== متغيرات التعرف على الدرج ====================
+bool stairsDetected = false;
+int stairsDetectionCount = 0;
+const int STAIRS_CONFIRM_COUNT = 2; // تأكيد الاكتشاف بعد صورتين متتاليتين
+
+// ==================== الإنذار ====================
+bool alertActive = false;
+unsigned long lastAlertTime = 0;
+const unsigned long ALERT_INTERVAL = 1000; // إنذار كل ثانية
+
+// ==================== الإحصائيات ====================
+unsigned long totalImagesSent = 0;
+unsigned long stairsDetections = 0;
+unsigned long alertsTriggered = 0;
+
+// ==================== Setup ====================
+void setup() {
+  Serial.begin(115200);
+  Serial.setDebugOutput(true);
+  Serial.println();
+  
+  delay(1000); // تأخير لاستقرار الطاقة
+  
+  Serial.println("╔════════════════════════════════════════╗");
+  Serial.println("║   ESP32-CAM Stairs Detection System   ║");
+  Serial.println("║      with Distance Sensor (Sharp)     ║");
+  Serial.println("╚════════════════════════════════════════╝");
+  Serial.println();
+  
+  // تهيئة LED الفلاش
+  pinMode(4, OUTPUT);
+  digitalWrite(4, LOW);
+  
+  // تهيئة حساس المسافة
+  initDistanceSensor();
+  
+  // تهيئة الكاميرا
+  if (!setupCamera()) {
+    Serial.println("[ERROR] Camera setup failed!");
+    while(1) {
+      blinkLED(2, 200);
+      delay(1000);
+    }
+  }
+  
+  // الاتصال بالWiFi
+  if (!connectWiFi()) {
+    Serial.println("[ERROR] WiFi connection failed!");
+    while(1) {
+      blinkLED(3, 200);
+      delay(1000);
+    }
+  }
+  
+  // اختبار الاتصال بالخادم
+  if (!testServerConnection()) {
+    Serial.println("[WARNING] Server connection test failed!");
+  }
+  
+  // عرض معلومات النظام
+  printSystemInfo();
+  
+  Serial.println();
+  Serial.println("✅ System initialized successfully!");
+  Serial.println("📡 Ready for operation...");
+  
+  // إشارة نجاح التشغيل
+  blinkLED(5, 100);
+}
+
+// ==================== تهيئة حساس المسافة ====================
+void initDistanceSensor() {
+  Serial.println("[INFO] Initializing distance sensor...");
+  
+  // تعيين دقة ADC
+  analogReadResolution(12);
+  analogSetAttenuation(ADC_11db);
+  
+  // تهيئة مصفوفة المتوسط
+  for (int i = 0; i < numReadings; i++) {
+    readings[i] = 0;
+  }
+  
+  // قراءة أولية للتخلص من القراءات غير المستقرة
+  for (int i = 0; i < 5; i++) {
+    analogRead(DISTANCE_SENSOR_PIN);
+    delay(10);
+  }
+  
+  Serial.println("[OK] Distance sensor ready on GPIO " + String(DISTANCE_SENSOR_PIN));
+}
+
+// ==================== قراءة المسافة ====================
+float readDistance() {
+  // قراءة القيمة التماثلية
+  int analogValue = analogRead(DISTANCE_SENSOR_PIN);
+  
+  // ترشيح القيم غير المنطقية
+  if (analogValue < 50 || analogValue > 3000) {
+    return -1.0;
+  }
+  
+  // حساب المتوسط المتحرك
+  total = total - readings[readIndex];
+  readings[readIndex] = analogValue;
+  total = total + readings[readIndex];
+  readIndex = (readIndex + 1) % numReadings;
+  
+  average = total / numReadings;
+  
+  // تحويل إلى جهد (3.3V لـ ESP32)
+  float voltage = average * (3.3 / 4095.0);
+  
+  // التحقق من نطاق الجهد
+  if (voltage < 0.5 || voltage > 3.0) {
+    return -1.0;
+  }
+  
+  // تحويل الجهد إلى مسافة (معادلة لحساس Sharp GP2Y0A21YK0F)
+  float distance_cm = 27.86 / (voltage - 0.42);
+  
+  // تطبيق حدود الحساس (10-80 سم)
+  if (distance_cm < 10.0) distance_cm = 10.0;
+  if (distance_cm > 80.0) distance_cm = 80.0;
+  
+  return distance_cm;
+}
+
+// ==================== تهيئة الكاميرا ====================
+bool setupCamera() {
+  Serial.println("[INFO] Initializing camera...");
+  
+  // إيقاف WiFi مؤقتاً أثناء تهيئة الكاميرا
+  WiFi.mode(WIFI_OFF);
+  delay(100);
+  
+  camera_config_t config;
+  config.ledc_channel = LEDC_CHANNEL_0;
+  config.ledc_timer = LEDC_TIMER_0;
+  config.pin_d0 = Y2_GPIO_NUM;
+  config.pin_d1 = Y3_GPIO_NUM;
+  config.pin_d2 = Y4_GPIO_NUM;
+  config.pin_d3 = Y5_GPIO_NUM;
+  config.pin_d4 = Y6_GPIO_NUM;
+  config.pin_d5 = Y7_GPIO_NUM;
+  config.pin_d6 = Y8_GPIO_NUM;
+  config.pin_d7 = Y9_GPIO_NUM;
+  config.pin_xclk = XCLK_GPIO_NUM;
+  config.pin_pclk = PCLK_GPIO_NUM;
+  config.pin_vsync = VSYNC_GPIO_NUM;
+  config.pin_href = HREF_GPIO_NUM;
+  config.pin_sccb_sda = SIOD_GPIO_NUM;
+  config.pin_sccb_scl = SIOC_GPIO_NUM;
+  config.pin_pwdn = PWDN_GPIO_NUM;
+  config.pin_reset = RESET_GPIO_NUM;
+  
+  config.xclk_freq_hz = 5000000; // 5MHz لثبات أفضل
+  
+  // استخدام RGB565
+  config.pixel_format = PIXFORMAT_RGB565;
+  
+  // إعدادات متوافقة مع الذاكرة
+  if (psramFound() && ESP.getFreePsram() > 2000000) {
+    config.frame_size = FRAMESIZE_QVGA; // 320x240
+    config.fb_count = 2;
+    config.grab_mode = CAMERA_GRAB_LATEST;
+    config.fb_location = CAMERA_FB_IN_PSRAM;
+  } else {
+    config.frame_size = FRAMESIZE_QQVGA; // 160x120
+    config.fb_count = 1;
+    config.grab_mode = CAMERA_GRAB_WHEN_EMPTY;
+    config.fb_location = CAMERA_FB_IN_DRAM;
+  }
+
+  esp_err_t err = ESP_FAIL;
+  int attempts = 0;
+  
+  // محاولات متعددة لتهيئة الكاميرا
+  while (err != ESP_OK && attempts < 3) {
+    Serial.printf("[INFO] Camera init attempt %d\n", attempts + 1);
+    err = esp_camera_init(&config);
+    
+    if (err != ESP_OK) {
+      Serial.printf("[ERROR] Attempt %d failed: 0x%x\n", attempts + 1, err);
+      delay(500);
+      attempts++;
+      
+      if (attempts >= 1) {
+        config.frame_size = FRAMESIZE_QQVGA;
+        config.xclk_freq_hz = 2000000;
+      }
+    }
+  }
+  
+  if (err != ESP_OK) {
+    Serial.println("[ERROR] Camera init failed after all attempts");
+    WiFi.mode(WIFI_STA);
+    return false;
+  }
+
+  sensor_t *s = esp_camera_sensor_get();
+  if (s != NULL) {
+    s->set_brightness(s, 0);
+    s->set_contrast(s, 0);
+    s->set_saturation(s, 0);
+    s->set_special_effect(s, 0);
+    s->set_whitebal(s, 1);
+    s->set_gain_ctrl(s, 1);
+    s->set_exposure_ctrl(s, 1);
+    s->set_quality(s, 10);
+  }
+
+  Serial.println("[OK] Camera initialized successfully");
+  
+  // إعادة تشغيل WiFi
+  WiFi.mode(WIFI_STA);
+  return true;
+}
+
+// ==================== الاتصال بالWiFi ====================
+bool connectWiFi() {
+  Serial.println("[INFO] Connecting to WiFi...");
+  
+  WiFi.begin(ssid, password);
+  WiFi.setSleep(false);
+  
+  Serial.print("📡 Connecting");
+  int attempts = 0;
+  while (WiFi.status() != WL_CONNECTED && attempts < 30) {
+    delay(500);
+    Serial.print(".");
+    attempts++;
+    blinkLED(1, 100);
+  }
+  
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("\n[OK] WiFi connected successfully");
+    Serial.print("📶 IP Address: ");
+    Serial.println(WiFi.localIP());
+    Serial.print("📶 Signal Strength: ");
+    Serial.print(WiFi.RSSI());
+    Serial.println(" dBm");
+    return true;
+  } else {
+    Serial.println("\n[ERROR] WiFi connection failed");
+    return false;
+  }
+}
+
+// ==================== اختبار الاتصال بالخادم ====================
+bool testServerConnection() {
+  if (WiFi.status() != WL_CONNECTED) {
+    return false;
+  }
+  
+  HTTPClient http;
+  String testURL = String(serverURL) + "/test-connection";
+  
+  Serial.print("[INFO] Testing server connection: ");
+  Serial.println(testURL);
+  
+  http.begin(testURL);
+  http.setTimeout(10000);
+  http.addHeader("Connection", "close");
+  
+  int responseCode = http.GET();
+  
+  if (responseCode > 0) {
+    String response = http.getString();
+    Serial.printf("[OK] Server connection: %d - %s\n", responseCode, response.c_str());
+    http.end();
+    return true;
+  } else {
+    Serial.printf("[ERROR] Server connection failed: %d\n", responseCode);
+    http.end();
+    return false;
+  }
+}
+
+// ==================== الحلقة الرئيسية ====================
+void loop() {
+  unsigned long currentMillis = millis();
+  
+  // 1. قراءة المسافة باستمرار
+  if (currentMillis - lastDistanceCheck >= DISTANCE_CHECK_INTERVAL) {
+    float newDistance = readDistance();
+    
+    if (newDistance > 0) {
+      currentDistance = newDistance;
+      
+      // التحقق من السلامة بناءً على المسافة
+      checkDistanceSafety();
+    }
+    
+    lastDistanceCheck = currentMillis;
+  }
+  
+  // 2. التقاط الصور دورياً
+  if (currentMillis - lastCaptureTime >= CAPTURE_INTERVAL) {
+    captureAndSendImage();
+    lastCaptureTime = currentMillis;
+  }
+  
+  // 3. التحكم في الإنذار
+  handleAlert();
+  
+  // 4. مراقبة حالة WiFi
+  monitorWiFi();
+  
+  // 5. معالجة الأوامر من Serial
+  handleSerialCommands();
+  
+  // 6. تحديث عرض الحالة
+  static unsigned long lastStatusUpdate = 0;
+  if (currentMillis - lastStatusUpdate >= 2000) {
+    updateStatusDisplay();
+    lastStatusUpdate = currentMillis;
+  }
+  
+  delay(10); // تأخير قصير لتجنب حمل المعالج
+}
+
+// ==================== التحقق من سلامة المسافة ====================
+void checkDistanceSafety() {
+  static float lastSafeDistance = 0;
+  
+  switch (currentState) {
+    case STATE_NORMAL:
+      // في الحالة العادية، فقط تسجيل المسافة
+      break;
+      
+    case STATE_STAIRS_DETECTED:
+      // إذا تم اكتشاف درج، مراقبة المسافة
+      if (currentDistance < safeDistanceThreshold) {
+        if (lastSafeDistance >= safeDistanceThreshold || lastSafeDistance == 0) {
+          Serial.println("🚨 WARNING: Too close to stairs!");
+          Serial.printf("   Distance: %.1f cm | Threshold: %.1f cm\n", 
+                       currentDistance, safeDistanceThreshold);
+          currentState = STATE_TOO_CLOSE;
+          alertsTriggered++;
+          triggerAlert(true);
+        }
+      }
+      break;
+      
+    case STATE_TOO_CLOSE:
+      // إذا كان بعيداً عن الدرج، العودة للحالة السابقة
+      if (currentDistance >= safeDistanceThreshold) {
+        Serial.println("✅ Safe distance restored");
+        Serial.printf("   Distance: %.1f cm\n", currentDistance);
+        currentState = STATE_STAIRS_DETECTED;
+        triggerAlert(false);
+      }
+      break;
+      
+    case STATE_ALERT:
+      // حالة الإنذار النشط
+      break;
+  }
+  
+  lastSafeDistance = currentDistance;
+}
+
+// ==================== التقاط وإرسال الصورة ====================
+void captureAndSendImage() {
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("[ERROR] Not connected to WiFi");
+    return;
+  }
+  
+  // فتح فلاش أثناء التقاط الصورة
+  digitalWrite(4, LOW);
+  
+  Serial.println("📸 Capturing image...");
+  
+  camera_fb_t *fb = esp_camera_fb_get();
+  if (!fb) {
+    Serial.println("[ERROR] Failed to capture image");
+    digitalWrite(4, LOW);
+    return;
+  }
+  
+  digitalWrite(4, LOW);
+  
+  Serial.printf("🖼 Image captured: %dx%d, %d bytes\n", 
+                fb->width, fb->height, fb->len);
+  
+  // إرسال الصورة للخادم
+  bool sent = sendImageToServer(fb);
+  
+  if (sent) {
+    totalImagesSent++;
+    
+    // محاكاة استجابة الخادم (في الواقع سيكون من الخادم الفعلي)
+    bool serverDetectedStairs = simulateServerResponse();
+    
+    if (serverDetectedStairs) {
+      handleStairsDetection();
+    } else {
+      handleNoStairs();
+    }
+  }
+  
+  esp_camera_fb_return(fb);
+}
+
+// ==================== إرسال الصورة للخادم ====================
+bool sendImageToServer(camera_fb_t *fb) {
+  if (WiFi.status() != WL_CONNECTED) {
+    return false;
+  }
+  
+  HTTPClient http;
+  String fullURL = String(serverURL) + "/predict-binary";
+  
+  http.begin(fullURL);
+  
+  String boundary = "ESP32CameraBoundary";
+  http.addHeader("Content-Type", "multipart/form-data; boundary=" + boundary);
+  http.addHeader("Connection", "close");
+  
+  // بناء body ال request
+  String body = "";
+  body += "--" + boundary + "\r\n";
+  body += "Content-Disposition: form-data; name=\"image_data\"; filename=\"camera_capture.bin\"\r\n";
+  body += "Content-Type: application/octet-stream\r\n\r\n";
+  
+  String body_end = "\r\n--" + boundary + "\r\n";
+  body_end += "Content-Disposition: form-data; name=\"width\"\r\n\r\n";
+  body_end += String(fb->width) + "\r\n";
+  
+  body_end += "--" + boundary + "\r\n";
+  body_end += "Content-Disposition: form-data; name=\"height\"\r\n\r\n";
+  body_end += String(fb->height) + "\r\n";
+  
+  body_end += "--" + boundary + "\r\n";
+  body_end += "Content-Disposition: form-data; name=\"format\"\r\n\r\n";
+  body_end += "RGB565\r\n";
+  
+  body_end += "--" + boundary + "--\r\n";
+  
+  size_t total_size = body.length() + fb->len + body_end.length();
+  
+  uint8_t* full_payload = (uint8_t*)malloc(total_size);
+  if (!full_payload) {
+    Serial.println("[ERROR] Failed to allocate memory");
+    http.end();
+    return false;
+  }
+  
+  size_t pos = 0;
+  memcpy(full_payload + pos, body.c_str(), body.length());
+  pos += body.length();
+  memcpy(full_payload + pos, fb->buf, fb->len);
+  pos += fb->len;
+  memcpy(full_payload + pos, body_end.c_str(), body_end.length());
+  
+  Serial.printf("[INFO] Sending %d bytes to server\n", total_size);
+  
+  int maxRetries = 3;
+  int retryCount = 0;
+  int httpResponseCode = -1;
+  
+  while (retryCount < maxRetries) {
+    Serial.printf("[INFO] Attempt %d/%d\n", retryCount + 1, maxRetries);
+    
+    httpResponseCode = http.POST(full_payload, total_size);
+    
+    if (httpResponseCode > 0) {
+      String response = http.getString();
+      processServerResponse(response);
+      break;
+    } else {
+      Serial.printf("[ERROR] Attempt failed: %d\n", httpResponseCode);
+      retryCount++;
+      delay(2000);
+    }
+  }
+  
+  free(full_payload);
+  
+  if (httpResponseCode > 0) {
+    Serial.printf("[OK] Server response: %d\n", httpResponseCode);
+    http.end();
+    return true;
+  } else {
+    Serial.printf("[ERROR] All attempts failed: %d\n", httpResponseCode);
+    http.end();
+    return false;
+  }
+}
+
+// ==================== معالجة استجابة الخادم ====================
+void processServerResponse(String response) {
+  Serial.print("[INFO] Server response: ");
+  Serial.println(response);
+  
+  // البحث عن كلمة "stairs" في الرد
+  response.toLowerCase();
+  if (response.indexOf("stairs") != -1 || response.indexOf("stair") != -1) {
+    handleStairsDetection();
+  } else if (response.indexOf("normal") != -1 || response.indexOf("clear") != -1) {
+    handleNoStairs();
+  } else {
+    Serial.println("[INFO] Unknown server response");
+  }
+}
+
+// ==================== محاكاة استجابة الخادم (للاختبار) ====================
+bool simulateServerResponse() {
+  // محاكاة اكتشاف درج بنسبة 30% للاختبار
+  // في التطبيق الحقيقي، ستأتي هذه المعلومة من الخادم
+  
+  // استخدام مسافة أقل من العتبة كشرط إضافي
+  bool distanceCondition = currentDistance < safeDistanceThreshold * 1.5;
+  
+  // توليد عشوائي مع اعتبار المسافة
+  bool detected = distanceCondition && (random(0, 100) < 30);
+  
+  return detected;
+}
+
+// ==================== معالجة اكتشاف الدرج ====================
+void handleStairsDetection() {
+  stairsDetectionCount++;
+  
+  if (stairsDetectionCount >= STAIRS_CONFIRM_COUNT) {
+    if (!stairsDetected) {
+      Serial.println("⚠ ⚠ ⚠  STAIRS DETECTED! ⚠ ⚠ ⚠");
+      Serial.println("   Activating distance monitoring...");
+      
+      stairsDetected = true;
+      stairsDetections++;
+      currentState = STATE_STAIRS_DETECTED;
+      
+      // تفعيل مراقبة المسافة
+      triggerAlert(true);
+      
+      // عرض المسافة الحالية
+      Serial.printf("   Current distance: %.1f cm\n", currentDistance);
+      Serial.printf("   Safe threshold: %.1f cm\n", safeDistanceThreshold);
+    }
+  } else {
+    Serial.printf("[INFO] Stairs detection count: %d/%d\n", 
+                  stairsDetectionCount, STAIRS_CONFIRM_COUNT);
+  }
+}
+
+// ==================== معالجة عدم وجود درج ====================
+void handleNoStairs() {
+  if (stairsDetectionCount > 0) {
+    stairsDetectionCount = 0;
+  }
+  
+  if (stairsDetected) {
+    Serial.println("✅ ✅ ✅  NO STAIRS DETECTED  ✅ ✅ ✅");
+    Serial.println("   Deactivating distance monitoring...");
+    
+    stairsDetected = false;
+    currentState = STATE_NORMAL;
+    triggerAlert(false);
+  }
+}
+
+// ==================== التحكم في الإنذار ====================
+void handleAlert() {
+  unsigned long currentMillis = millis();
+  
+  if (alertActive) {
+    if (currentState == STATE_TOO_CLOSE || currentState == STATE_ALERT) {
+      if (currentMillis - lastAlertTime >= ALERT_INTERVAL) {
+        // وميز LED بسرعة للإنذار
+        static bool ledState = false;
+        ledState = !ledState;
+        digitalWrite(4, ledState ? HIGH : LOW);
+        
+        // يمكن إضافة بيزر هنا
+        if (ledState) {
+          Serial.println("🚨 🚨 🚨  DANGER! Too close to stairs! 🚨 🚨 🚨");
+        }
+        
+        lastAlertTime = currentMillis;
+      }
+    } else {
+      // إيقاف الإنذار
+      alertActive = false;
+      digitalWrite(4, LOW);
+    }
+  }
+}
+
+void triggerAlert(bool activate) {
+  if (activate) {
+    if (!alertActive) {
+      alertActive = true;
+      lastAlertTime = millis();
+      Serial.println("🔴 ALERT ACTIVATED");
+      blinkLED(3, 200);
+    }
+  } else {
+    if (alertActive) {
+      alertActive = false;
+      digitalWrite(4, LOW);
+      Serial.println("🟢 ALERT DEACTIVATED");
+    }
+  }
+}
+
+// ==================== مراقبة WiFi ====================
+void monitorWiFi() {
+  static unsigned long lastWiFiCheck = 0;
+  static bool wasConnected = true;
+  
+  unsigned long currentMillis = millis();
+  
+  if (currentMillis - lastWiFiCheck >= 10000) { // كل 10 ثواني
+    bool isConnected = (WiFi.status() == WL_CONNECTED);
+    
+    if (wasConnected && !isConnected) {
+      Serial.println("[WARNING] WiFi disconnected!");
+      blinkLED(5, 100);
+    } else if (!wasConnected && isConnected) {
+      Serial.println("[OK] WiFi reconnected!");
+      blinkLED(2, 200);
+    }
+    
+    wasConnected = isConnected;
+    lastWiFiCheck = currentMillis;
+  }
+}
+
+// ==================== معالجة أوامر Serial ====================
+void handleSerialCommands() {
+  if (Serial.available()) {
+    String command = Serial.readStringUntil('\n');
+    command.trim();
+    
+    if (command == "status") {
+      printDetailedStatus();
+      
+    } else if (command == "capture") {
+      Serial.println("[CMD] Manual capture triggered");
+      captureAndSendImage();
+      
+    } else if (command == "distance") {
+      Serial.printf("[INFO] Current distance: %.1f cm\n", currentDistance);
+      
+    } else if (command.startsWith("threshold ")) {
+      float newThreshold = command.substring(10).toFloat();
+      if (newThreshold >= 10 && newThreshold <= 100) {
+        safeDistanceThreshold = newThreshold;
+        Serial.printf("[OK] Safe threshold set to: %.1f cm\n", safeDistanceThreshold);
+      } else {
+        Serial.println("[ERROR] Invalid threshold (10-100 cm)");
+      }
+      
+    } else if (command == "reset") {
+      Serial.println("[CMD] Resetting system state...");
+      currentState = STATE_NORMAL;
+      stairsDetected = false;
+      stairsDetectionCount = 0;
+      alertActive = false;
+      digitalWrite(4, LOW);
+      Serial.println("[OK] System reset complete");
+      
+    } else if (command == "help") {
+      printHelp();
+      
+    } else {
+      Serial.println("[ERROR] Unknown command. Type 'help' for list.");
+    }
+  }
+}
+
+// ==================== تحديث عرض الحالة ====================
+void updateStatusDisplay() {
+  static int displayCounter = 0;
+  displayCounter++;
+  
+  // عرض مختصر كل 2 ثانية
+  if (displayCounter % 5 == 0) {
+    Serial.print("📊 Status: ");
+    switch (currentState) {
+      case STATE_NORMAL: Serial.print("NORMAL"); break;
+      case STATE_STAIRS_DETECTED: Serial.print("STAIRS_DETECTED"); break;
+      case STATE_TOO_CLOSE: Serial.print("TOO_CLOSE"); break;
+      case STATE_ALERT: Serial.print("ALERT"); break;
+    }
+    
+    Serial.printf(" | 📏 Dist: %.1fcm | 🖼 Sent: %lu", 
+                  currentDistance, totalImagesSent);
+    
+    if (stairsDetected) {
+      Serial.print(" | ⚠ Stairs");
+    }
+    
+    if (alertActive) {
+      Serial.print(" | 🚨 Alert");
+    }
+    
+    Serial.println();
+  }
+}
+
+// ==================== دوال مساعدة ====================
+void blinkLED(int times, int duration) {
+  for (int i = 0; i < times; i++) {
+    digitalWrite(4, HIGH);
+    delay(duration);
+    digitalWrite(4, LOW);
+    if (i < times - 1) delay(duration);
+  }
+}
+
+void printSystemInfo() {
+  Serial.println("╔════════════════════════════════════════╗");
+  Serial.println("║         SYSTEM INFORMATION            ║");
+  Serial.println("╠════════════════════════════════════════╣");
+  Serial.printf("║ ESP32-CAM Model: OV2640               ║\n");
+  Serial.printf("║ Free Heap: %7d bytes            ║\n", ESP.getFreeHeap());
+  Serial.printf("║ PSRAM: %9s                    ║\n", psramFound() ? "Available" : "Not Available");
+  if (psramFound()) {
+    Serial.printf("║ Free PSRAM: %6d bytes            ║\n", ESP.getFreePsram());
+  }
+  Serial.printf("║ Distance Sensor: GPIO %-2d            ║\n", DISTANCE_SENSOR_PIN);
+  Serial.printf("║ Safe Distance Threshold: %-4.1f cm   ║\n", safeDistanceThreshold);
+  Serial.println("╚════════════════════════════════════════╝");
+}
+
+void printDetailedStatus() {
+  Serial.println("\n╔════════════════════════════════════════╗");
+  Serial.println("║        DETAILED SYSTEM STATUS         ║");
+  Serial.println("╠════════════════════════════════════════╣");
+  Serial.printf("║ System State: %-23s ║\n", 
+                getStateString(currentState).c_str());
+  Serial.printf("║ WiFi Status: %-25s ║\n",
+                WiFi.status() == WL_CONNECTED ? "Connected" : "Disconnected");
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.printf("║ IP Address: %-25s ║\n", 
+                  WiFi.localIP().toString().c_str());
+    Serial.printf("║ Signal: %-4d dBm                     ║\n", WiFi.RSSI());
+  }
+  Serial.printf("║ Current Distance: %-7.1f cm         ║\n", currentDistance);
+  Serial.printf("║ Safe Threshold: %-8.1f cm         ║\n", safeDistanceThreshold);
+  Serial.printf("║ Stairs Detected: %-19s ║\n", 
+                stairsDetected ? "YES" : "NO");
+  Serial.printf("║ Alert Active: %-22s ║\n",
+                alertActive ? "YES" : "NO");
+  Serial.println("╠════════════════════════════════════════╣");
+  Serial.printf("║ Statistics:                            ║\n");
+  Serial.printf("║   Images Sent: %-8lu            ║\n", totalImagesSent);
+  Serial.printf("║   Stairs Detections: %-6lu        ║\n", stairsDetections);
+  Serial.printf("║   Alerts Triggered: %-6lu        ║\n", alertsTriggered);
+  Serial.println("╚════════════════════════════════════════╝\n");
+}
+
+String getStateString(SystemState state) {
+  switch (state) {
+    case STATE_NORMAL: return "Normal";
+    case STATE_STAIRS_DETECTED: return "Stairs Detected";
+    case STATE_TOO_CLOSE: return "Too Close";
+    case STATE_ALERT: return "Alert Active";
+    default: return "Unknown";
+  }
+}
+
+void printHelp() {
+  Serial.println("\n╔════════════════════════════════════════╗");
+  Serial.println("║           AVAILABLE COMMANDS          ║");
+  Serial.println("╠════════════════════════════════════════╣");
+  Serial.println("║ status     - Show detailed system info║");
+  Serial.println("║ capture    - Manually capture image   ║");
+  Serial.println("║ distance   - Show current distance    ║");
+  Serial.println("║ threshold X- Set safe distance (10-100)║");
+  Serial.println("║ reset      - Reset system state       ║");
+  Serial.println("║ help       - Show this help           ║");
+  Serial.println("╚════════════════════════════════════════╝\n");
+}

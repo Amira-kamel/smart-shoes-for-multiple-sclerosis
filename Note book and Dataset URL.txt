@@ -1,0 +1,7 @@
+================= Machine Learning Model on Git hub (note book) =====================================
+
+https://github.com/Amira-kamel/Graduation_Project/blob/main/Software/GP_Model5.ipynb
+
+================ Data set URl =======================================================================
+
+https://www.kaggle.com/datasets/merakamel/stairs-dataset-for-detection

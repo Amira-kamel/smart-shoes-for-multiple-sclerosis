@@ -1,0 +1,138 @@
+// #include "esp_camera.h"
+// #include <WiFi.h>
+// #include "board_config.h"
+
+// const char *ssid = "HUAWEI nova 3e";
+// const char *password = "3baf2e1000a5";
+
+// void startCameraServer();
+// void setupLedFlash();
+
+// void setup() {
+//   Serial.begin(115200);
+//   Serial.setDebugOutput(true);
+//   Serial.println();
+
+//   // Check memory
+//   Serial.printf("PSRAM: %d, Free PSRAM: %d\n", ESP.getPsramSize(), ESP.getFreePsram());
+
+//   camera_config_t config;
+//   config.ledc_channel = LEDC_CHANNEL_0;
+//   config.ledc_timer = LEDC_TIMER_0;
+//   config.pin_d0 = Y2_GPIO_NUM;
+//   config.pin_d1 = Y3_GPIO_NUM;
+//   config.pin_d2 = Y4_GPIO_NUM;
+//   config.pin_d3 = Y5_GPIO_NUM;
+//   config.pin_d4 = Y6_GPIO_NUM;
+//   config.pin_d5 = Y7_GPIO_NUM;
+//   config.pin_d6 = Y8_GPIO_NUM;
+//   config.pin_d7 = Y9_GPIO_NUM;
+//   config.pin_xclk = XCLK_GPIO_NUM;
+//   config.pin_pclk = PCLK_GPIO_NUM;
+//   config.pin_vsync = VSYNC_GPIO_NUM;
+//   config.pin_href = HREF_GPIO_NUM;
+//   config.pin_sccb_sda = SIOD_GPIO_NUM;
+//   config.pin_sccb_scl = SIOC_GPIO_NUM;
+//   config.pin_pwdn = PWDN_GPIO_NUM;
+//   config.pin_reset = RESET_GPIO_NUM;
+  
+//   // إعدادات متوافقة مع السنسور
+//   config.xclk_freq_hz = 10000000; // 10MHz لثبات أفضل
+//   config.pixel_format = PIXFORMAT_RGB565; // ضروري لهذا السنسور
+  
+//   if (psramFound() && ESP.getFreePsram() > 2000000) {
+//     Serial.println("Using PSRAM for better performance");
+//     config.frame_size = FRAMESIZE_VGA; // 640x480
+//     config.fb_count = 2;
+//     config.grab_mode = CAMERA_GRAB_LATEST;
+//     config.fb_location = CAMERA_FB_IN_PSRAM;
+//   } else {
+//     // بدون PSRAM أو ذاكرة غير كافية
+//     Serial.println("Using DRAM configuration");
+//     config.frame_size = FRAMESIZE_QVGA; // 320x240
+//     config.fb_count = 1;
+//     config.grab_mode = CAMERA_GRAB_WHEN_EMPTY;
+//     config.fb_location = CAMERA_FB_IN_DRAM;
+//   }
+
+//   // Initialize camera
+//   Serial.println("Initializing camera...");
+//   esp_err_t err = esp_camera_init(&config);
+  
+//   if (err != ESP_OK) {
+//     Serial.printf("Camera init failed: 0x%x\n", err);
+    
+//     // محاولة بإعدادات أكثر تحفظاً
+//     Serial.println("Trying fallback configuration...");
+//     config.frame_size = FRAMESIZE_QQVGA; // 160x120
+//     config.fb_count = 1;
+//     config.xclk_freq_hz = 5000000; // 5MHz
+//     err = esp_camera_init(&config);
+    
+//     if (err != ESP_OK) {
+//       Serial.printf("Camera init still failed: 0x%x\n", err);
+//       Serial.println("Please check camera connections and model");
+//       return;
+//     }
+//   }
+
+//   Serial.println("Camera initialized successfully!");
+
+//   // تحسين إعدادات السنسور
+//   sensor_t *s = esp_camera_sensor_get();
+  
+//   // إعدادات لتحسين الأداء
+//   s->set_brightness(s, 0);     // سطوع عادي
+//   s->set_contrast(s, 0);       // تباين عادي
+//   s->set_saturation(s, 0);     // تشبع عادي
+//   s->set_special_effect(s, 0); // بدون تأثيرات خاصة
+  
+//   // تحسين السرعة
+//   s->set_quality(s, 10);
+  
+// #if defined(CAMERA_MODEL_M5STACK_WIDE) || defined(CAMERA_MODEL_M5STACK_ESP32CAM)
+//   s->set_vflip(s, 1);
+//   s->set_hmirror(s, 1);
+// #endif
+
+// #if defined(CAMERA_MODEL_ESP32S3_EYE)
+//   s->set_vflip(s, 1);
+// #endif
+
+// #if defined(LED_GPIO_NUM)
+//   setupLedFlash();
+// #endif
+
+//   // اتصال Wi-Fi
+//   WiFi.begin(ssid, password);
+//   WiFi.setSleep(false);
+  
+//   Serial.print("Connecting to WiFi");
+//   int attempts = 0;
+//   while (WiFi.status() != WL_CONNECTED && attempts < 30) {
+//     delay(500);
+//     Serial.print(".");
+//     attempts++;
+//   }
+  
+//   if (WiFi.status() == WL_CONNECTED) {
+//     Serial.println("\nWiFi connected successfully!");
+//     Serial.print("IP Address: ");
+//     Serial.println(WiFi.localIP());
+    
+//     startCameraServer();
+//     Serial.println("Camera server started");
+//   } else {
+//     Serial.println("\nWiFi connection failed!");
+//   }
+// }
+
+// void loop() {
+//   // يمكن إضافة مؤشر تشغيل هنا
+//   static unsigned long lastPrint = 0;
+//   if (millis() - lastPrint > 10000) {
+//     lastPrint = millis();
+//     Serial.println("Camera is running...");
+//   }
+//   delay(1000);
+// }
